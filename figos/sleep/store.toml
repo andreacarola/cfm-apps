@@ -1,0 +1,5 @@
+name = "Sleep"
+summary = "Your latest recorded sleep interval and a local history on figOS"
+version = "0.1.1"
+author = "The figOS Authors"
+screenshots = ["shots/history.png", "shots/overview.png", "shots/stages.png"]
