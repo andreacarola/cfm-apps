@@ -13,6 +13,9 @@ static int list_count;
 static uint8_t sent[FIG_PHONE_MSG];
 static int sent_len;
 static int phone_result = FIG_OK;
+static int notification_count;
+static int saw_nothing_x;
+static char notification_title[32], notification_text[48];
 
 double fig_now(void) { return now; }
 void fig_wake_at(double t) { wake = t; }
@@ -62,14 +65,29 @@ void fig_list(const int *rows, int bytes, int top)
 void fig_swipe_content(int on) { (void)on; }
 int fig_phone_send(const void *m, int n) { assert(n <= FIG_PHONE_MSG); memcpy(sent, m, n); sent_len = n; return phone_result; }
 int fig_phone_recv(void *m, int cap) { (void)m; (void)cap; return 0; }
+void fig_notify(const char *title, int tn, const char *text, int n)
+{
+    assert(tn < (int)sizeof notification_title && n < (int)sizeof notification_text);
+    memcpy(notification_title, title, (size_t)tn);
+    notification_title[tn] = 0;
+    memcpy(notification_text, text, (size_t)n);
+    notification_text[n] = 0;
+    notification_count++;
+}
 void fig_edge_button(const char *s, int n, int icon) { (void)s; (void)n; (void)icon; }
 void fig_sfx(int kind) { (void)kind; }
+void fig_fill_circle(float x, float y, float r, int c, float a)
+{ (void)x; (void)y; (void)r; (void)c; (void)a; }
 void fig_fill_rrect(float x, float y, float w, float h, float r, int c, float a)
 { (void)x; (void)y; (void)w; (void)h; (void)r; (void)c; (void)a; }
 void fig_icon(int icon, float x, float y, float size, int color, float a)
 { (void)icon; (void)x; (void)y; (void)size; (void)color; (void)a; }
 float fig_text(int type, const char *s, int n, float x, float y, int align, int color, float alpha)
-{ (void)type; (void)s; (void)n; (void)x; (void)y; (void)align; (void)color; (void)alpha; return 0; }
+{
+    (void)type; (void)x; (void)y; (void)align; (void)color; (void)alpha;
+    if (n == 23 && !memcmp(s, "Sync watch in Nothing X", 23)) saw_nothing_x = 1;
+    return 0;
+}
 float fig_text_width(int type, const char *s, int n)
 { (void)type; (void)s; (void)n; return 100; }
 
@@ -78,6 +96,14 @@ static void set_record(int start_time, int end_time)
     input[0] = 1;
     input[1] = start_time;
     input[2] = end_time;
+    input[3] = 0;
+    memset(input + 4, 0, sizeof input - 4 * sizeof input[0]);
+}
+
+static void set_stages(const int *stages, int count)
+{
+    input[3] = count;
+    memcpy(input + 4, stages, (size_t)count * 2 * sizeof input[0]);
 }
 
 static void answer_zone(const char *text)
@@ -107,17 +133,23 @@ int main(void)
     assert(status == DENIED && !history.enabled && !writes);
     phone_result = FIG_ERR_OFFLINE;
     step(0);
-    assert(zone_offline && !zone_ok);
+    assert(!zone_ok);
     phone_result = FIG_OK;
 
     result = FIG_OK;
     set_record(1735686000, 1735714800);
+    const int first_stages[] = { 0, 5700, 1, 7200, 1, 8100, 2, 6600 };
+    set_stages(first_stages, 4);
     now += 5;
     step(0);
     assert(status == AVAILABLE && history.count == 1 && history.enabled && writes == 1);
+    assert(stage_data_ok && stage_count == 3 && stage_total == 27600);
+    assert(stage_seconds[0] == 5700 && stage_seconds[1] == 15300 && stage_seconds[2] == 6600);
+    assert(!notification_count);
     assert(wake == now + POLL_SECONDS);
     char text[48];
     duration(text, latest); assert(!strcmp(text, "8 h"));
+    stage_duration(text, stage_seconds[0]); assert(!strcmp(text, "1 h 35 min"));
     assert(!interval(text, latest) && !local_date(text, latest.end));
     request_zone();
     assert(sent_len == 7 && !memcmp(sent, "R1Q", 3) && sent[4] == 0x60 && !memcmp(sent + 5, "tz", 2));
@@ -173,15 +205,25 @@ int main(void)
 
     show_history();
     assert(page && list_count == 2);
+    edge_tap();
+    assert(page == PAGE_STAGES && list_count == 4);
+    list_row(1, 414, 104, 52, 0);
+    list_row(2, 414, 104, 52, 0);
+    list_row(3, 414, 104, 52, 0);
+    stage_duration(text, stage_seconds[2]); assert(!strcmp(text, "1 h 50 min"));
+    show_history();
     set_record(1735772400, 1735801200);
     fail_save = 1;
     now += POLL_SECONDS;
     frame(0);
     assert(history.count == 2 && list_count == 3 && dirty && save_failed && saved.count == 1);
+    assert(!notification_count);
     fail_save = 0;
     now += POLL_SECONDS;
     frame(0);
     assert(!dirty && !save_failed && saved.count == 2);
+    assert(notification_count == 1 && !strcmp(notification_title, "Sleep recorded"));
+    assert(!strcmp(notification_text, "8 h"));
     assert(drag(FIG_DRAG_BEGIN, 0, 0, 0, 0));
     assert(drag(FIG_DRAG_END, 0, 120, 0, 0));
     assert(!page && list_count == 0);
@@ -192,9 +234,13 @@ int main(void)
     set_record(1735772400, 1735804800);
     poll();
     assert(history.count == 2 && history.records[0].end == 1735804800);
+    assert(notification_count == 1);
     input[0] = 0;
     poll();
     assert(status == EMPTY && history.count == 2);
+    saw_nothing_x = 0;
+    draw();
+    assert(saw_nothing_x);
     result = FIG_ERR_DENIED;
     show_history();
     poll();
@@ -203,6 +249,15 @@ int main(void)
     set_record(100, 99);
     poll();
     assert(status == BAD_DATA && history.count == 2);
+    set_record(1735772400, 1735804800);
+    input[3] = STAGE_ROWS + 1;
+    poll();
+    assert(status == AVAILABLE && !stage_data_ok);
+    int malformed[FIG_SLEEP_INTS] = { [3] = 1, [4] = STAGE_TYPES, [5] = 60 };
+    assert(!parse_stages(malformed));
+    malformed[4] = 0;
+    malformed[5] = -1;
+    assert(!parse_stages(malformed));
 
     memset(&history, 0, sizeof history);
     history.magic = MAGIC;

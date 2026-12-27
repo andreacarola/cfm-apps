@@ -3,6 +3,7 @@
 #include "figos_app.h"
 
 FIG_APP("sleep", "Sleep", "9BC2E5", "timelapse");
+FIG_ICON("sleep.icon");
 
 #define HISTORY_MAX 32
 #define MAGIC 0x31504c53u
@@ -13,6 +14,8 @@ FIG_APP("sleep", "Sleep", "9BC2E5", "timelapse");
 #define ZONE_TEXT_MAX 512
 #define RECORD_BYTES 121
 #define ZONE_RECORDS 6
+#define STAGE_TYPES 4
+#define STAGE_ROWS 50
 
 typedef struct { int32_t start, end; } record_t;
 typedef struct {
@@ -27,17 +30,25 @@ typedef struct {
 } zone_t;
 
 enum { WAITING, AVAILABLE, EMPTY, DENIED, UNSUPPORTED, BAD_DATA, FAILED };
+enum { PAGE_HOME, PAGE_HISTORY, PAGE_STAGES };
+enum { RECORD_UNCHANGED, RECORD_UPDATED, RECORD_ADDED };
 static history_t history;
 static record_t latest;
 static int status = WAITING, storage_ok, dirty, save_failed, page;
+static uint64_t stage_seconds[STAGE_TYPES], stage_total;
+static uint8_t stage_kinds[STAGE_TYPES];
+static int stage_count, stage_data_ok, stage_error_logged, notification_pending;
+static int32_t notification_start;
 static double next_poll;
 static zone_t zone;
-static int zone_ok, zone_save_failed, zone_waiting, zone_length, zone_total, zone_offline;
+static int zone_ok, zone_save_failed, zone_waiting, zone_length, zone_total;
 static uint8_t zone_id, zone_have, zone_sizes[ZONE_RECORDS];
 static char zone_text[ZONE_TEXT_MAX];
 static double zone_next, zone_delay;
 static void show_home(void);
 static void update_history_list(int top);
+static void update_stage_list(int top);
+static int duration(char *out, record_t r);
 
 static int valid(record_t r) { return r.start > 0 && r.end > r.start; }
 
@@ -117,7 +128,6 @@ static void request_zone(void)
     double now = fig_now();
     int result = fig_phone_send(msg, sizeof msg);
     if (result == FIG_ERR_BUSY) { zone_next = now + 0.5; return; }
-    zone_offline = result != FIG_OK;
     zone_next = now + zone_delay;
     if (zone_delay < 300) zone_delay = zone_delay > 150 ? 300 : zone_delay * 2;
     zone_waiting = result == FIG_OK;
@@ -173,7 +183,9 @@ static void take_zone(const uint8_t *m, int n)
 
 static void update_edge(void)
 {
-    if (page || status == DENIED || status == UNSUPPORTED) fig_edge_button(FIG_S(""), FIG_I_NONE);
+    if (page == PAGE_HISTORY) fig_edge_button(FIG_S("Stages"), FIG_I_TIMELAPSE);
+    else if (page == PAGE_STAGES) fig_edge_button(FIG_S("History"), FIG_I_LIST);
+    else if (status == DENIED || status == UNSUPPORTED) fig_edge_button(FIG_S(""), FIG_I_NONE);
     else fig_edge_button(FIG_S("History"), FIG_I_LIST);
 }
 
@@ -215,30 +227,77 @@ static void save_history(void)
     dirty = save_failed = 0;
 }
 
-static void remember(record_t record)
+static int parse_stages(const int *data)
+{
+    uint64_t totals[STAGE_TYPES] = { 0 };
+    int count = data[3];
+    if (count < 0 || count > STAGE_ROWS) return 0;
+    for (int i = 0; i < count; i++) {
+        int kind = data[4 + i * 2], seconds = data[5 + i * 2];
+        if (kind < 0 || kind >= STAGE_TYPES || seconds < 0) return 0;
+        totals[kind] += (uint32_t)seconds;
+    }
+
+    memcpy(stage_seconds, totals, sizeof totals);
+    stage_total = 0;
+    stage_count = 0;
+    for (int kind = 0; kind < STAGE_TYPES; kind++) {
+        stage_total += stage_seconds[kind];
+        if (stage_seconds[kind]) stage_kinds[stage_count++] = (uint8_t)kind;
+    }
+    stage_data_ok = 1;
+    stage_error_logged = 0;
+    return 1;
+}
+
+static void clear_stages(void)
+{
+    memset(stage_seconds, 0, sizeof stage_seconds);
+    stage_total = 0;
+    stage_count = stage_data_ok = 0;
+}
+
+static int remember(record_t record)
 {
     uint32_t at = history.count;
     for (uint32_t i = 0; i < history.count; i++) {
         if (history.records[i].start == record.start) { at = i; break; }
     }
-    if (at < history.count && history.records[at].end == record.end) return;
+    if (at < history.count && history.records[at].end == record.end) return RECORD_UNCHANGED;
+    int result = at < history.count ? RECORD_UPDATED : RECORD_ADDED;
     if (at < history.count) {
         for (uint32_t i = at + 1; i < history.count; i++) history.records[i - 1] = history.records[i];
         history.count--;
     }
     at = 0;
     while (at < history.count && history.records[at].end > record.end) at++;
-    if (at == HISTORY_MAX) return;
+    if (at == HISTORY_MAX) return RECORD_UNCHANGED;
     if (history.count < HISTORY_MAX) history.count++;
     for (uint32_t i = history.count - 1; i > at; i--) history.records[i] = history.records[i - 1];
     history.records[at] = record;
     dirty = 1;
+    return result;
+}
+
+static void notify_saved_record(void)
+{
+    if (!notification_pending || dirty || !storage_ok) return;
+    for (uint32_t i = 0; i < history.count; i++) {
+        if (history.records[i].start != notification_start) continue;
+        char text[32];
+        int n = duration(text, history.records[i]);
+        fig_notify(FIG_S("Sleep recorded"), text, n);
+        notification_pending = 0;
+        return;
+    }
+    notification_pending = 0;
 }
 
 static void poll(void)
 {
     int data[FIG_SLEEP_INTS] = { 0 };
-    uint32_t previous_count = history.count;
+    int history_changed = 0, previously_enabled = history.enabled;
+    clear_stages();
     int r = fig_health_sleep(data, sizeof data);
     if (r == FIG_ERR_DENIED) status = DENIED;
     else if (r == FIG_ERR_UNSUPPORTED) status = UNSUPPORTED;
@@ -256,13 +315,26 @@ static void poll(void)
             } else {
                 latest = record;
                 status = AVAILABLE;
-                if (storage_ok) remember(record);
+                if (!parse_stages(data)) {
+                    if (!stage_error_logged) fig_log(FIG_S("Sleep: invalid stage data"));
+                    stage_error_logged = 1;
+                }
+                if (storage_ok) {
+                    int result = remember(record);
+                    history_changed = result != RECORD_UNCHANGED;
+                    if (previously_enabled && result == RECORD_ADDED) {
+                        notification_pending = 1;
+                        notification_start = record.start;
+                    }
+                }
             }
         }
         save_history();
+        notify_saved_record();
     }
-    if (page && (status == DENIED || status == UNSUPPORTED)) show_home();
-    else if (page && previous_count != history.count) update_history_list(-1);
+    if (page != PAGE_HOME && (status == DENIED || status == UNSUPPORTED)) show_home();
+    else if (page == PAGE_HISTORY && history_changed) update_history_list(-1);
+    else if (page == PAGE_STAGES) update_stage_list(-1);
     update_edge();
     schedule();
 }
@@ -299,6 +371,19 @@ static int duration(char *out, record_t r)
     if (mins % 60) {
         if (n) n = append(out, n, " ");
         n = append(out, number(out, n, mins % 60), " min");
+    }
+    return n;
+}
+
+static int stage_duration(char *out, uint64_t seconds)
+{
+    if (!seconds) return append(out, 0, "0 min");
+    if (seconds < 60) return append(out, 0, "<1 min");
+    int hours = (int)(seconds / 3600), mins = (int)((seconds % 3600) / 60), n = 0;
+    if (hours) n = append(out, number(out, n, hours), " h");
+    if (mins || !hours) {
+        if (n) n = append(out, n, " ");
+        n = append(out, number(out, n, mins), " min");
     }
     return n;
 }
@@ -357,16 +442,31 @@ static void update_history_list(int top)
     fig_list(rows, (int)((history.count + 1) * sizeof rows[0]), top);
 }
 
+static void update_stage_list(int top)
+{
+    int rows[STAGE_TYPES + 2], count = stage_data_ok ? stage_count : 0;
+    rows[0] = -120;
+    for (int i = 0; i < (count ? count : 1); i++) rows[i + 1] = -104;
+    fig_list(rows, (count ? count + 1 : 2) * (int)sizeof rows[0], top);
+}
+
 static void show_history(void)
 {
-    page = 1;
+    page = PAGE_HISTORY;
     update_edge();
     update_history_list(0);
 }
 
+static void show_stages(void)
+{
+    page = PAGE_STAGES;
+    update_edge();
+    update_stage_list(0);
+}
+
 static void show_home(void)
 {
-    page = 0;
+    page = PAGE_HOME;
     clear_list();
     update_edge();
 }
@@ -410,16 +510,21 @@ FIG_EXPORT(step) void step(float dt)
 
 FIG_EXPORT(draw) void draw(void)
 {
-    if (page) return;
+    if (page != PAGE_HOME) return;
     fig_text(FIG_T_TITLE_MEDIUM, FIG_S("Sleep"), 233, 70, FIG_ALIGN_MIDDLE, FIG_C_PRIMARY, 1);
     if (status != AVAILABLE) {
         const char *title = status == DENIED ? "Health access off" : status == UNSUPPORTED ? "Not available"
-                          : status == BAD_DATA || status == FAILED ? "Can't read sleep" : "No sleep record";
+                          : status == BAD_DATA || status == FAILED ? "Can't read sleep" : "No sleep yet";
         const char *note = status == DENIED ? "Allow in Settings > Apps" : status == UNSUPPORTED ? "This watch has no records"
-                         : status == BAD_DATA || status == FAILED ? "Trying again later" : "Wear the watch to sleep";
+                         : status == BAD_DATA || status == FAILED ? "Trying again later"
+                         : status == EMPTY ? "Sync watch in Nothing X" : "Wear your watch tonight";
+        fig_fill_circle(233, 146, 36, FIG_C_SURFACE_CONTAINER_HIGH, 1);
         fig_icon(status == DENIED ? FIG_I_LOCK : FIG_I_TIMELAPSE, 233, 146, 52, FIG_C_PRIMARY, 1);
         fig_text(FIG_T_TITLE_SMALL, title, fig_strlen(title), 233, 211, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE, 1);
         fig_text(FIG_T_BODY_SMALL, note, fig_strlen(note), 233, 251, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
+        if (status == EMPTY || status == WAITING) {
+            fig_text(FIG_T_BODY_SMALL, FIG_S("Sleep is detected automatically"), 233, 279, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
+        }
     } else {
         char text[48];
         int n = duration(text, latest);
@@ -428,16 +533,17 @@ FIG_EXPORT(draw) void draw(void)
         if (width <= 200) fig_icon(FIG_I_TIMELAPSE, 104, 135, 44, FIG_C_PRIMARY, 1);
         fig_text(type, text, n, width <= 200 ? 254 : 233, 135, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE, 1);
         fig_text(FIG_T_BODY_MEDIUM, FIG_S("Recorded interval"), 233, 190, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
+        fig_text(FIG_T_BODY_SMALL, FIG_S("Detected automatically"), 233, 214, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
         n = interval(text, latest);
         if (n) {
-            fig_text(FIG_T_BODY_SMALL, text, n, 233, 231, FIG_ALIGN_MIDDLE, FIG_C_PRIMARY, 1);
+            fig_text(FIG_T_BODY_SMALL, text, n, 233, 250, FIG_ALIGN_MIDDLE, FIG_C_PRIMARY, 1);
             n = append(text, 0, "End: ");
             n += local_date(text + n, latest.end);
-            fig_text(FIG_T_BODY_SMALL, text, n, 233, 270, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
+            fig_text(FIG_T_BODY_SMALL, text, n, 233, 281, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
         } else {
-            fig_text(FIG_T_BODY_SMALL, FIG_S("Time zone unavailable"), 233, 231, FIG_ALIGN_MIDDLE, FIG_C_PRIMARY, 1);
-            const char *help = zone_offline ? "Connect FMC Companion" : "Open Settings in FMC";
-            fig_text(FIG_T_BODY_SMALL, help, fig_strlen(help), 233, 270, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
+            fig_text(FIG_T_BODY_SMALL, FIG_S("Time zone unavailable"), 233, 250, FIG_ALIGN_MIDDLE, FIG_C_PRIMARY, 1);
+            const char *help = "FMC only for local time";
+            fig_text(FIG_T_BODY_SMALL, help, fig_strlen(help), 233, 281, FIG_ALIGN_MIDDLE, FIG_C_ON_SURFACE_VARIANT, 1);
         }
     }
     if (!storage_ok || save_failed || zone_save_failed) {
@@ -448,7 +554,13 @@ FIG_EXPORT(draw) void draw(void)
 
 FIG_EXPORT(edge_tap) void edge_tap(void)
 {
-    if (!page && status != DENIED && status != UNSUPPORTED) {
+    if (page == PAGE_HOME && status != DENIED && status != UNSUPPORTED) {
+        fig_sfx(FIG_SFX_CLICK);
+        show_history();
+    } else if (page == PAGE_HISTORY) {
+        fig_sfx(FIG_SFX_CLICK);
+        show_stages();
+    } else if (page == PAGE_STAGES) {
         fig_sfx(FIG_SFX_CLICK);
         show_history();
     }
@@ -457,14 +569,43 @@ FIG_EXPORT(edge_tap) void edge_tap(void)
 FIG_EXPORT(drag) int drag(int phase, int axis, float dx, float dy, float v)
 {
     (void)dy; (void)v;
-    if (!page || axis) return 0;
-    if (phase == FIG_DRAG_END && dx > 80) show_home();
+    if (page == PAGE_HOME || axis) return 0;
+    if (phase == FIG_DRAG_END && dx > 80) {
+        if (page == PAGE_STAGES) show_history();
+        else show_home();
+    }
     return 1;
 }
 
 FIG_EXPORT(list_row) void list_row(int i, float w, float h, float r, int down)
 {
     (void)h; (void)r; (void)down;
+    if (page == PAGE_STAGES) {
+        if (i == 0) {
+            fig_text(FIG_T_TITLE_MEDIUM, FIG_S("Sleep stages"), w / 2, 20, FIG_ALIGN_CENTER, FIG_C_ON_SURFACE, 1);
+            const char *sub = stage_data_ok ? "Generic stage IDs" : "Stage data unavailable";
+            if (stage_data_ok && !stage_count) sub = "No stage records";
+            fig_text(FIG_T_BODY_SMALL, sub, fig_strlen(sub), w / 2, 64, FIG_ALIGN_CENTER, FIG_C_ON_SURFACE_VARIANT, 1);
+            return;
+        }
+        if (i < 1) return;
+        if (!stage_data_ok || !stage_count) {
+            if (i == 1) fig_text(FIG_T_LABEL_MEDIUM, FIG_S("No stage data"), 0, 0, FIG_ALIGN_LEFT, FIG_C_ON_SURFACE_VARIANT, 1);
+            return;
+        }
+        if (i > stage_count) return;
+        int kind = stage_kinds[i - 1];
+        char label[12], value[32];
+        int n = append(label, 0, "Stage ");
+        n = number(label, n, kind);
+        fig_text(FIG_T_LABEL_MEDIUM, label, n, 0, 0, FIG_ALIGN_LEFT, FIG_C_ON_SURFACE, 1);
+        n = stage_duration(value, stage_seconds[kind]);
+        fig_text(FIG_T_LABEL_SMALL, value, n, w, 0, FIG_ALIGN_RIGHT, FIG_C_ON_SURFACE_VARIANT, 1);
+        fig_fill_rrect(0, 82, w, 10, 5, FIG_C_TRACK, 1);
+        fig_fill_rrect(0, 82, w * (float)stage_seconds[kind] / (float)stage_total, 10, 5, FIG_C_PRIMARY, 1);
+        return;
+    }
+    if (page != PAGE_HISTORY) return;
     if (i == 0) {
         fig_text(FIG_T_TITLE_MEDIUM, FIG_S("History"), w / 2, 20, FIG_ALIGN_CENTER, FIG_C_ON_SURFACE, 1);
         const char *sub = !storage_ok ? "History unavailable" : history.count ? "10 h scale" : "No records yet";

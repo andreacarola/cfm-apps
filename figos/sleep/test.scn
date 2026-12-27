@@ -1,5 +1,5 @@
-# Run from target/figos after building sleep.wasm.
-console app file sleep.wasm
+# Run from the repository after `make build APP=sleep`; the simulator resolves this path from .sdk/figos/tools/host.
+console app file ../../../../target/figos/sleep.wasm
 frames 2
 console watch health 300 500 55 120
 console watch phone
@@ -20,6 +20,13 @@ wait 1
 expect text History
 expect text 10 h scale
 shot history
+tap 230 360
+wait 1
+expect text Sleep stages
+shot stages
+swipe right
+wait 1
+expect text History
 swipe right
 wait 1
 expect text Recorded interval
@@ -39,3 +46,4 @@ open sleep
 wait 1
 expect text Health access off
 expect no-text Recorded interval
+shot denied
