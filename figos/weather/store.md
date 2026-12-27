@@ -2,8 +2,9 @@ See your phone's temperature, today's high and low, and three forecast hours. Ch
 top menu. A watch-face slot can show the temperature; `?` means the forecast's age is unknown.
 
 The watch receives one city from Nothing X; cities in another phone weather app cannot be selected here. The original
-app's Open-Meteo connection, place picker, manual refresh and tile are not available in this version. The phone's
-condition codes are not shown as descriptions. Since the
+app's Open-Meteo connection, place picker, manual refresh and tile are not available in this version. Condition
+descriptions and icons use a community-deduced CMF code mapping, not a verified Nothing X specification; unknown
+codes are shown as unknown. Snow and ice codes in particular need verification on a watch. Since the
 watch does not provide a reliable reception time, this app cannot guarantee that the forecast is recent.
 
 This app keeps the original figOS Weather ID and temperature-unit setting.

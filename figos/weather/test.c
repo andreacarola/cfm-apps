@@ -11,6 +11,7 @@ static char face_text[16];
 static char drawn[12][64];
 static int drawn_type[12];
 static int ndrawn;
+static int shapes, icons;
 
 double fig_now(void) { return now; }
 int fig_weather_get(int *out, int bytes)
@@ -70,6 +71,26 @@ float fig_text_width(int type, const char *s, int n)
     (void)type; (void)s;
     return n >= 7 ? 110 : 60;
 }
+void fig_line(float x0, float y0, float x1, float y1, float w, int c, float a)
+{
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)w; (void)c; (void)a; shapes++;
+}
+void fig_arc(float x, float y, float r, float w, float a0, float a1, int c, float a)
+{
+    (void)x; (void)y; (void)r; (void)w; (void)a0; (void)a1; (void)c; (void)a; shapes++;
+}
+void fig_fill_circle(float x, float y, float r, int c, float a)
+{
+    (void)x; (void)y; (void)r; (void)c; (void)a; shapes++;
+}
+void fig_fill_rrect(float x, float y, float w, float h, float r, int c, float a)
+{
+    (void)x; (void)y; (void)w; (void)h; (void)r; (void)c; (void)a; shapes++;
+}
+void fig_icon(int icon, float x, float y, float size, int c, float a)
+{
+    (void)icon; (void)x; (void)y; (void)size; (void)c; (void)a; icons++;
+}
 
 int main(void)
 {
@@ -79,12 +100,16 @@ int main(void)
     assert(!strcmp(face_text, "--"));
 
     input[FIG_W_TEMP] = -1;
+    input[FIG_W_CODE] = 26;
     input[FIG_W_DAYS_AT] = -5;
     input[FIG_W_DAYS_AT + 1] = 10;
     input[FIG_W_FIRST_HOUR] = 23;
     input[FIG_W_HOURS_AT] = 1;
+    input[FIG_W_HOURS_AT + 1] = 1;
     input[FIG_W_HOURS_AT + 6] = NONE;
+    input[FIG_W_HOURS_AT + 7] = 4;
     input[FIG_W_HOURS_AT + 12] = 3;
+    input[FIG_W_HOURS_AT + 13] = 23;
     result = FIG_OK;
     now = 4;
     frame(0);
@@ -96,11 +121,34 @@ int main(void)
     assert(!strcmp(face_text, "?30\xC2\xB0" "F"));
     draw();
     assert(!strcmp(drawn[0], "30\xC2\xB0" "F"));
-    assert(!strcmp(drawn[3], "H 50\xC2\xB0" "F  L 23\xC2\xB0" "F"));
+    assert(!strcmp(drawn[1], "Partly cloudy"));
+    assert(!strcmp(drawn[2], "H 50\xC2\xB0" "F  L 23\xC2\xB0" "F"));
+    assert(!strcmp(drawn[3], "Age unknown"));
     assert(!strcmp(drawn[4], "23:00"));
     assert(!strcmp(drawn[5], "34\xC2\xB0" "F"));
     assert(!strcmp(drawn[6], "2:00") && !strcmp(drawn[7], "--"));
     assert(!strcmp(drawn[8], "5:00"));
+    assert(icons >= 2 && shapes > 1);
+    forecast[FIG_W_HOURS_AT + 1] = 0;
+    ndrawn = icons = shapes = 0;
+    draw();
+    assert(icons == 1); /* only the partly-cloudy current condition has a sun */
+    forecast[FIG_W_HOURS_AT + 1] = 1;
+    forecast[FIG_W_CODE] = 7;
+    ndrawn = 0;
+    draw();
+    assert(!strcmp(drawn[1], "Condition unknown"));
+    forecast[FIG_W_CODE] = 26;
+
+    const char *word;
+    assert(condition(0, &word) == WX_UNKNOWN && !strcmp(word, "Condition unknown"));
+    assert(condition(7, &word) == WX_UNKNOWN && !strcmp(word, "Condition unknown"));
+    assert(condition(5, &word) == WX_SNOW && !strcmp(word, "Snow / ice"));
+    assert(condition(11, &word) == WX_SNOW && !strcmp(word, "Snow / ice"));
+    assert(condition(24, &word) == WX_PARTLY_NIGHT && !strcmp(word, "Partly cloudy"));
+    int before = shapes + icons;
+    weather_draw_icon(WX_UNKNOWN, 233, 150, 72, FIG_C_PRIMARY);
+    assert(shapes + icons == before);
 
     forecast[FIG_W_TEMP] = -100;
     forecast[FIG_W_HOURS_AT] = -100;
@@ -123,7 +171,7 @@ int main(void)
     ndrawn = 0;
     draw();
     assert(!strcmp(drawn[0], "-1\xC2\xB0" "C"));
-    assert(!strcmp(drawn[3], "H 10\xC2\xB0" "C  L -5\xC2\xB0" "C"));
+    assert(!strcmp(drawn[2], "H 10\xC2\xB0" "C  L -5\xC2\xB0" "C"));
 
     now = 10;
     frame(0);

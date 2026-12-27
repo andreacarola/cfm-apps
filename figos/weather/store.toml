@@ -1,4 +1,4 @@
 name = "Weather for figOS"
 summary = "Your phone's weather on figOS, with a value for the watch face"
-version = "0.1.1"
+version = "0.1.2"
 author = "The figOS Authors"
